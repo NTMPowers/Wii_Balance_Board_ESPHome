@@ -1,6 +1,7 @@
 from esphome import automation
 import esphome.codegen as cg
 from esphome.components import binary_sensor, sensor
+import esphome.components.esp32 as esp32_comp
 import esphome.config_validation as cv
 from esphome.const import (
     CONF_BATTERY_LEVEL,
@@ -116,6 +117,13 @@ CONFIG_SCHEMA = cv.Schema(
 )
 
 async def to_code(config):
+    # Bluedroid headers (esp_bt.h etc.) live in the IDF "bt" component, which
+    # ESPHome excludes by default; request it so the component is included.
+    if hasattr(esp32_comp, "request_bluetooth"):
+        esp32_comp.request_bluetooth()
+    elif hasattr(esp32_comp, "include_builtin_idf_component"):
+        esp32_comp.include_builtin_idf_component("bt")
+
     var = cg.new_Pvariable(config[CONF_ID])
 
     await cg.register_component(var, config)

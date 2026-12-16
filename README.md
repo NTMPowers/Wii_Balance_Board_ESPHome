@@ -67,9 +67,10 @@ logger:
 
 external_components:
   - source:
-      type: local
-      path: ./wii_balance_board_component
-    components: [ wii_balance_board ]
+      type: git
+      url: https://github.com/NTMPowers/Wii_Balance_Board_ESPHome
+      ref: main
+    components: [wii_balance_board]
     
 globals:
   - id: loading_offset
