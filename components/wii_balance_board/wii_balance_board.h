@@ -15,9 +15,17 @@ namespace esphome {
 namespace wii_balance_board {
 
 struct Sample {
-  float samples[128]{};
-  size_t sample_count{0};
-  size_t samples_filled{0};
+  // Nintendo weighing procedure (manual section 4.5): zero is set with no
+  // load, then the user steps on (typically one foot first, load variable
+  // for a second or two), then a fixed 2 s measurement window is taken.
+  enum class Stage : uint8_t { WAITING_FOR_STEP, SETTLING, MEASURING };
+  Stage stage{Stage::WAITING_FOR_STEP};
+  uint32_t settle_samples{0};
+  float window[120]{};
+  float sensor_sum[4]{};
+  size_t window_count{0};
+  float temperature_sum{0};
+  uint32_t temperature_count{0};
   uint8_t temperature{0};
   uint8_t referenceTemperature{0};
   float measurement{NAN};
@@ -48,7 +56,6 @@ class WiiBalanceBoard : public Component {
   void set_weight(sensor::Sensor *weight);
   void set_syncing(binary_sensor::BinarySensor *syncing);
   void set_ready_to_step_on(binary_sensor::BinarySensor *ready);
-  void set_stddev(float stddev);
   void set_led_pin(int led_pin);
   void set_led_inverted(bool inverted);
 
@@ -78,7 +85,6 @@ class WiiBalanceBoard : public Component {
   detail::Wii wii;
   std::unordered_map<uint16_t, Sample> sampleMap;
   detail::TaskQueue queue;
-  uint32_t last_low_weight_log_ms_{0};
   // Disconnect tasks capture the generation at scheduling time and are discarded when
   // stale, so a timer from a dead session cannot kill a fresh one (the controller
   // reuses connection handles).
@@ -88,12 +94,11 @@ class WiiBalanceBoard : public Component {
   uint64_t active_bdaddr_{0};
   uint32_t active_generation_{0};
   bool active_board_{false};
-  // Set once the board's 0 kg points and reference temperature have been rewritten.
+  // Set once the zero point has been established in RAM for this connection.
   bool board_zeroed_{false};
   // Calibration offset for the currently connected board, loaded from NVS on connect.
   float active_offset_{0.0f};
 
-  float std_dev_;
   int led_pin_ = -1;
   bool led_inverted_ = false;
 

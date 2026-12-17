@@ -67,9 +67,10 @@ logger:
 
 external_components:
   - source:
-      type: local
-      path: ./wii_balance_board_component
-    components: [ wii_balance_board ]
+      type: git
+      url: https://github.com/NTMPowers/Wii_Balance_Board_ESPHome
+      ref: main
+    components: [wii_balance_board]
     
 globals:
   - id: loading_offset
@@ -132,7 +133,6 @@ Two complete example configs, both set up for a WEMOS LOLIN32 Lite:
 
 | Option | Default | Description |
 | --- | --- | --- |
-| `standard_deviation` | `0.2` | Maximum standard deviation, in kg, for a set of samples to count as a steady weight. Lower is stricter. |
 | `syncing` | `Syncing` | Binary sensor, on while scanning for a board. |
 | `ready_to_step_on` | `Ready to weigh` | Binary sensor, on once the board has been zeroed and it is safe to step on. |
 | `weight` | `Weight` | Measured weight. |

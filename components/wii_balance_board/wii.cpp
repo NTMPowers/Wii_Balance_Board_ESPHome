@@ -36,9 +36,12 @@ class Wii::BalanceBoard {
   // EEPROM. COLLECTING averages the raw sensors over TARE_WINDOW_MS, the result becomes
   // the new 0 kg points, and the temperature read during that window becomes the new
   // reference temperature.
-  enum class TareStage : uint8_t { IDLE, COLLECTING, WRITE_ZERO, WRITE_TEMP, VERIFY_ZERO, VERIFY_TEMP };
+  enum class TareStage : uint8_t { IDLE, COLLECTING };
 
   static constexpr uint32_t TARE_WINDOW_MS = 2000;
+  // Press values fluctuate for a short while after a temperature/reporting
+  // change (manual section 3.5); discard this long before averaging.
+  static constexpr uint32_t TARE_SETTLE_MS = 200;
   static constexpr uint8_t TARE_MAX_ATTEMPTS = 3;
   // Per-sensor count range over the window that still counts as an undisturbed board.
   static constexpr uint16_t TARE_MAX_SPREAD = 200;
@@ -47,6 +50,9 @@ class Wii::BalanceBoard {
 
   TareStage tareStage{TareStage::IDLE};
   uint32_t tareWindowStartMs{0};
+  uint32_t tareCollectStartMs{0};
+  float zeroShiftCounts_[4]{};
+  bool zeroSet_{false};
   uint8_t tareAttempt{0};
   uint32_t tareSum[4]{};
   uint16_t tareMin[4]{};
@@ -57,11 +63,11 @@ class Wii::BalanceBoard {
   uint8_t crcHeader[2]{};   // 0xA40020, 0xA40021
   uint8_t crcStored[4]{};   // 0xA4003C..0xA4003F
   uint8_t refTempByte61{0x01};
-  uint8_t pendingZero[8]{}; // new 0 kg points, big endian, ready to write
   std::function<void(uint16_t, bool)> onTared_;
 
   void restartTareWindow_() {
     tareWindowStartMs = millis();
+    tareCollectStartMs = tareWindowStartMs + TARE_SETTLE_MS;
     tareSamples = 0;
     std::memset(tareSum, 0, sizeof(tareSum));
   }
@@ -96,14 +102,18 @@ class Wii::BalanceBoard {
     tareSamples++;
   }
 
-  // Returns true when a usable empty-board average is ready to be written.
+  // Returns true when a usable empty-board average is ready. The zero point
+  // is kept in RAM only, as a load value per sensor (manual sections 3.5 and
+  // 4.5): factory calibration in EEPROM is never rewritten.
   bool tareFinalize_() {
     if (tareSamples == 0) {
       return false;
     }
     uint16_t average[4];
+    float averageRaw[4]{};
     for (uint8_t i = 0; i < 4; ++i) {
-      average[i] = static_cast<uint16_t>(tareSum[i] / tareSamples);
+      averageRaw[i] = static_cast<float>(tareSum[i]) / static_cast<float>(tareSamples);
+      average[i] = static_cast<uint16_t>(averageRaw[i] + 0.5f);
     }
     for (uint8_t i = 0; i < 4; ++i) {
       if (static_cast<uint32_t>(tareMax[i] - tareMin[i]) > TARE_MAX_SPREAD) {
@@ -123,9 +133,9 @@ class Wii::BalanceBoard {
     }
 
     for (uint8_t i = 0; i < 4; ++i) {
-      pendingZero[i * 2] = static_cast<uint8_t>(average[i] >> 8);
-      pendingZero[i * 2 + 1] = static_cast<uint8_t>(average[i] & 0xFF);
+      zeroShiftCounts_[i] = averageRaw[i] - static_cast<float>(calibration[i]);
     }
+    zeroSet_ = true;
     ESP_LOGD(TAG,
              "Averaged %lu empty samples: TR=%u BR=%u TL=%u BL=%u, temperature=%u, factory read %.2f kg",
              static_cast<unsigned long>(tareSamples), static_cast<unsigned>(average[0]),
@@ -153,8 +163,8 @@ class Wii::BalanceBoard {
     if (tareStage != TareStage::COLLECTING) {
       return;
     }
-    const uint32_t elapsed = static_cast<uint32_t>(millis() - tareWindowStartMs);
-    if (elapsed > TARE_WINDOW_MS && tareSamples == 0) {
+    const uint32_t elapsed = static_cast<uint32_t>(millis() - tareCollectStartMs);
+    if (static_cast<int32_t>(elapsed) > static_cast<int32_t>(TARE_WINDOW_MS) && tareSamples == 0) {
       failTare_("board sent no weight reports to average");
     }
   }
@@ -217,19 +227,30 @@ class Wii::BalanceBoard {
     uint16_t data_len = 8;
   }
 
+  // Interpolate against the factory calibration points shifted by the
+  // session zero point (empty-board average minus factory 0 kg point, in
+  // counts). Spans are unchanged; the shift is zero until zeroing completes,
+  // so tare validation still uses pure factory conversion. This measures
+  // change from the no-load state (manual section 2.1) even when the
+  // empty-board counts sit above or below the factory 0 kg points.
   int32_t interpolate(uint8_t pos, uint16_t *values) {
     uint16_t *cal = calibration.data();
+    const float shift = zeroShiftCounts_[pos];
+    const float p0 = static_cast<float>(cal[pos]) + shift;
+    const float p1 = static_cast<float>(cal[pos + 4]) + shift;
+    const float p2 = static_cast<float>(cal[pos + 8]) + shift;
+    const float value = static_cast<float>(values[pos]);
     float weight = 0;
 
-    if (values[pos] < cal[pos]) {  // 0kg
+    if (value < p0) {  // 0kg
       weight = 0;
-    } else if (values[pos] < cal[pos + 4]) {  // 17kg
-      weight = 17 * (float) (values[pos] - cal[pos]) / (float) (cal[pos + 4] - cal[pos]);
+    } else if (value < p1) {  // 17kg
+      weight = 17 * (value - p0) / (p1 - p0);
     } else {  // 34kg
-      weight = 17 + 17 * (float) (values[pos] - cal[pos + 4]) / (float) (cal[pos + 8] - cal[pos + 4]);
+      weight = 17 + 17 * (value - p1) / (p2 - p1);
     }
 
-    return weight * 1000;
+    return static_cast<int32_t>(weight * 1000);
   }
 
   void readCalibrationData(uint8_t *data, size_t len) {
@@ -401,63 +422,6 @@ class Wii::BalanceBoard {
         restartTareWindow_();
         return;
       }
-      case 9:  // 0 kg points written, now the reference temperature
-      case 10:  // temperature written, now verify
-        if (data[1] != 0x22 || len < 6) {
-          return;
-        }
-        if (data[5] != 0x00) {
-          failTare_("the board rejected a write");
-          return;
-        }
-        if (queryState == 9) {
-          write_memory(handle, 0x04, 0xA40060, {tareTemperature, refTempByte61});
-          queryState = 10;
-        } else {
-          read_memory(handle, 0x04, 0xA40024, 16);  // verify the 0 kg points landed
-          queryState = 11;
-        }
-        return;
-      case 11: {
-        if (data[1] != 0x21 || len < 23) {
-          return;
-        }
-        if (std::memcmp(data + 7, pendingZero, 8) != 0) {
-          failTare_("the 0 kg points did not read back correctly");
-          return;
-        }
-        // Adopt the values the board actually holds, so weight maths uses what is
-        // really in EEPROM rather than what we meant to write.
-        std::memcpy(calRaw, data + 7, 16);
-        for (uint8_t i = 0; i < 4; ++i) {
-          calibration[i] = data[7 + i * 2] * 256 + data[8 + i * 2];
-        }
-        read_memory(handle, 0x04, 0xA40060, 2);
-        queryState = 12;
-        return;
-      }
-      case 12: {
-        if (data[1] != 0x21 || len < 9) {
-          return;
-        }
-        if (data[7] != tareTemperature) {
-          failTare_("the reference temperature did not read back correctly");
-          return;
-        }
-        // The board now reports weight against this temperature.
-        referenceTemperature = tareTemperature;
-        tareStage = TareStage::IDLE;
-        queryState = 0;
-        set_reporting_mode(handle, 0x34, false);
-        ESP_LOGD(TAG, "Board zeroed: 0kg TR=%u BR=%u TL=%u BL=%u, reference temperature=%u",
-                 static_cast<unsigned>(calibration[0]), static_cast<unsigned>(calibration[1]),
-                 static_cast<unsigned>(calibration[2]), static_cast<unsigned>(calibration[3]),
-                 static_cast<unsigned>(referenceTemperature));
-        if (onTared_) {
-          onTared_(handle, true);
-        }
-        return;
-      }
       default:
         return;
     }
@@ -486,16 +450,26 @@ class Wii::BalanceBoard {
 
         // While zeroing, reports feed the average instead of producing a measurement.
         if (tareStage == TareStage::COLLECTING) {
+          if (static_cast<int32_t>(millis() - tareCollectStartMs) < 0) {
+            return false;  // settling discard after reporting/temperature change
+          }
           tareAccumulate_(mem);
-          if (static_cast<uint32_t>(millis() - tareWindowStartMs) >= TARE_WINDOW_MS && tareFinalize_()) {
-            tareStage = TareStage::WRITE_ZERO;
-            write_memory(handle, 0x04, 0xA40024, {pendingZero[0], pendingZero[1], pendingZero[2], pendingZero[3],
-                                                   pendingZero[4], pendingZero[5], pendingZero[6], pendingZero[7]});
-            queryState = 9;
-          }          return false;
+          if (static_cast<uint32_t>(millis() - tareCollectStartMs) >= TARE_WINDOW_MS && tareFinalize_()) {
+            tareStage = TareStage::IDLE;
+            queryState = 0;
+            set_reporting_mode(handle, 0x34, false);
+            ESP_LOGD(TAG, "Board zeroed: zero shift TR=%d BR=%d TL=%d BL=%d counts, reference temperature=%u",
+                     static_cast<int>(zeroShiftCounts_[0]), static_cast<int>(zeroShiftCounts_[1]),
+                     static_cast<int>(zeroShiftCounts_[2]), static_cast<int>(zeroShiftCounts_[3]),
+                     static_cast<unsigned>(referenceTemperature));
+            if (onTared_) {
+              onTared_(handle, true);
+            }
+          }
+          return false;
         }
-        if (tareStage != TareStage::IDLE) {
-          return false;  // ignore reports while the new zero is written and checked
+        if (tareStage != TareStage::IDLE || !zeroSet_) {
+          return false;
         }
 
         uint16_t values[4] = {

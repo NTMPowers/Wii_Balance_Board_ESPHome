@@ -11,32 +11,49 @@ reference temperature, in its own EEPROM. A reading is produced by interpolating
 cell between those points and correcting for the difference between the current
 temperature and the reference temperature.
 
-The 0 kg point drifts, and it is re-derived by the board on every boot, so the ESP32
-re-establishes it at the start of each connection:
+The 0 kg point drifts (hysteresis after unloading, and with time since power-on), so
+Nintendo's manual requires setting the zero point before every measurement. This
+component does that at the start of each connection, in host RAM only (manual section
+3.5); the board's EEPROM calibration is never written:
 
 1. The board's 0/17/34 kg points and reference temperature are read from EEPROM.
 2. The reporting mode is set to `0x34`, which is what makes the board stream weight
-   reports.
-3. The raw sensors are averaged over 2 seconds with nothing on the board.
-4. The average is written back as the new 0 kg points, and the temperature read during
-   that window is written back as the new reference temperature.
-5. Both are read back and compared against what was written.
+   reports. The first 200 ms of reports are discarded (values fluctuate briefly after
+   a reporting change, manual section 3.5).
+3. The raw sensors are averaged over 2 seconds (120 samples at 60 Hz) with nothing on
+   the board.
+4. The factory calibration points are shifted in RAM by (average − factory 0 kg point)
+   per sensor, spans unchanged. Subsequent readings interpolate against the shifted
+   points, so they measure change in counts from the empty-board average — including
+   when the empty-board counts sit below the factory 0 kg points, which the clamped
+   factory conversion alone would lose.
 
-A reading therefore comes from the board's own temperature-compensated calibration, with
-the zero fixed in the board's EEPROM.
+A reading therefore comes from the board's factory calibration — including the factory
+reference temperature used for temperature correction — minus the zero point measured
+moments before stepping on.
 
 Zeroing runs before you step on, because it needs an empty board and a measurement needs
-you on it. `Ready to weigh` goes on once the write has been verified, and only then is a
+you on it. `Ready to weigh` goes on once the zero point is set, and only then is a
 weight measured.
 
 The average is discarded and retried, up to three times, if a sensor moved more than 200
 counts over the window or the board already reads over 5 kg. If no usable average is
 found, `Ready to weigh` stays off and no weight is published for that session.
 
-The block checksum at `0xA4003C` is left as the factory set it, because no CRC32 over the
-calibration block reproduces the value stored there in either byte order, so there is no
-correct value to write. The rest of the factory block is logged at `DEBUG` on every
-connection so the original calibration can be restored by hand.
+Because the EEPROM is never written, the factory calibration block — including the
+checksum at `0xA4003C` — remains intact and valid for other hosts such as Wii Fit. The
+whole factory block is logged at `DEBUG` on every connection.
+
+## Measurement
+
+Stepping on takes a second or two: one foot first, load ramping and shifting between
+cells. The component therefore waits until both the left and right sensor pairs carry
+load steadily (60 samples), then collects a fixed 2-second window (120 samples). The
+window is accepted only if its minimum and maximum are within ±0.3 kg of the mean
+(manual section 4.4); otherwise the component settles and collects a new window. The
+temperature correction (Wii Fit's formula, see WiiBrew) is applied once to the window
+average, using the window's average temperature against the factory reference
+temperature. The per-board offset is applied after that.
 
 ## Pairing internals
 
