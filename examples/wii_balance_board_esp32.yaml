@@ -30,17 +30,19 @@ web_server:
 
 ota:
   - platform: esphome
-    password: !secret ota_password
 
 wifi:
   ssid: !secret wifi_ssid
   password: !secret wifi_password
+  power_save_mode: none
 
 external_components:
   - source:
-      type: local
-      path: ./wii_balance_board_component
+      type: git
+      url: https://github.com/NTMPowers/Wii_Balance_Board_ESPHome
+      ref: main
     components: [ wii_balance_board ]
+    refresh: always
     
 globals:
   - id: loading_offset

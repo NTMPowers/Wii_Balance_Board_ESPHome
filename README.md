@@ -67,9 +67,10 @@ logger:
 
 external_components:
   - source:
-      type: local
-      path: ./wii_balance_board_component
-    components: [ wii_balance_board ]
+      type: git
+      url: https://github.com/NTMPowers/Wii_Balance_Board_ESPHome
+      ref: main
+    components: [wii_balance_board]
     
 globals:
   - id: loading_offset
@@ -125,14 +126,15 @@ text:
 
 Two complete example configs, both set up for a WEMOS LOLIN32 Lite:
 
-- [`wii_balance_board_esp32.yaml`](wii_balance_board_esp32.yaml) — full working config.
-- [`wii_balance_board_esp32_pushover.yaml`](wii_balance_board_esp32_pushover.yaml) — the same, plus sends each completed measurement to Pushover.
+- [`wii_balance_board_esp32.yaml`](examples/wii_balance_board_esp32.yaml) — full working config.
+- [`wii_balance_board_esp32_pushover.yaml`](examples/wii_balance_board_esp32_pushover.yaml) — the same, plus sends each completed measurement to Pushover.
+
+Both examples set `power_save_mode: none` for the WiFi connection. On weak signals, ESPHome's default light power save can delay packets enough to cause connection timeouts.
 
 ### Options
 
 | Option | Default | Description |
 | --- | --- | --- |
-| `standard_deviation` | `0.2` | Maximum standard deviation, in kg, for a set of samples to count as a steady weight. Lower is stricter. |
 | `syncing` | `Syncing` | Binary sensor, on while scanning for a board. |
 | `ready_to_step_on` | `Ready to weigh` | Binary sensor, on once the board has been zeroed and it is safe to step on. |
 | `weight` | `Weight` | Measured weight. |
@@ -168,7 +170,15 @@ Connect the board and wait for `Ready to weigh` before stepping on it.
 Each weighing is one connection: the ESP32 zeroes the board, measures, then drops the
 link and the board powers off.
 
+## Tested versions
+
+Tested with ESPHome 2026.11.3 (ESP-IDF 5.5.6, Arduino 3.3.12) and ESPHome 2026.12.1 (ESP-IDF 6.1.1, Arduino 4.0.0).
+
 ## Contributions
 
 - The original wiimote code (wiimote_bt.h, Wiimote.h and Wiimot.cpp) was from https://github.com/takeru/Wiimote, and was extended in https://github.com/gulrotkake/esp32_wiimote .
 - Zeroing follows the procedure in Nintendo's own balance board programming manual and the register map in [WiiBrew](https://wiibrew.org/wiki/Wii_Balance_Board).
+
+## License
+
+AGPL-3.0-only. See [LICENSE](LICENSE).

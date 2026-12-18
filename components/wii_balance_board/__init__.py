@@ -1,6 +1,9 @@
+# SPDX-License-Identifier: AGPL-3.0-only
+
 from esphome import automation
 import esphome.codegen as cg
 from esphome.components import binary_sensor, sensor
+import esphome.components.esp32 as esp32_comp
 import esphome.config_validation as cv
 from esphome.const import (
     CONF_BATTERY_LEVEL,
@@ -27,7 +30,6 @@ CONF_READY_TO_STEP_ON = "ready_to_step_on"
 CONF_WEIGHT = "weight"
 CONF_TEMPERATURE = "temperature_sensor"
 CONF_REF_TEMPERATURE = "reference_temperature_sensor"
-CONF_STDDEV = "standard_deviation"
 CONF_LED_PIN = "led_pin"
 CONF_LED_INVERTED = "led_inverted"
 CONF_ON_MEASUREMENT = "on_measurement"
@@ -105,7 +107,6 @@ CONFIG_SCHEMA = cv.Schema(
         ): binary_sensor.binary_sensor_schema(
             icon=ICON_SCALE,
         ),
-        cv.Optional(CONF_STDDEV, default=0.4): cv.float_range(0, 5),
         cv.Optional(CONF_ON_MEASUREMENT): automation.validate_automation(
             single=True
         ),
@@ -116,6 +117,13 @@ CONFIG_SCHEMA = cv.Schema(
 )
 
 async def to_code(config):
+    # Bluedroid headers (esp_bt.h etc.) live in the IDF "bt" component, which
+    # ESPHome excludes by default; request it so the component is included.
+    if hasattr(esp32_comp, "request_bluetooth"):
+        esp32_comp.request_bluetooth()
+    elif hasattr(esp32_comp, "include_builtin_idf_component"):
+        esp32_comp.include_builtin_idf_component("bt")
+
     var = cg.new_Pvariable(config[CONF_ID])
 
     await cg.register_component(var, config)
@@ -142,13 +150,10 @@ async def to_code(config):
     )
     cg.add(var.set_ready_to_step_on(ready_to_step_on))
 
-    # is not None rather than a truth test: GPIO 0 and a 0.0 stddev are both valid.
+    # is not None rather than a truth test: GPIO 0 is a valid value.
     if (led_pin := config.get(CONF_LED_PIN)) is not None:
         cg.add(var.set_led_pin(led_pin))
     cg.add(var.set_led_inverted(config.get(CONF_LED_INVERTED)))
-
-    if (stddev := config.get(CONF_STDDEV)) is not None:
-        cg.add(var.set_stddev(stddev))
 
     if CONF_ON_MEASUREMENT in config:
         await automation.build_automation(

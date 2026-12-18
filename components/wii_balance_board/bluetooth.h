@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+
 #pragma once
 
 #include <algorithm>
@@ -120,6 +122,7 @@ class Bluetooth {
 
   // Device
   std::span<uint8_t, 6> macAddress();
+  bool started() const { return this->started_; }
 
   void onReady(const std::function<void(Bluetooth *)> &);
   void process();
@@ -153,6 +156,9 @@ class Bluetooth {
   void l2cap_connect(uint16_t handle, uint16_t psm, uint16_t mtu);
   bool l2cap_disconnect(uint16_t handle, uint16_t psm);
   void l2send_data(uint16_t handle, uint16_t psm, uint8_t *data, size_t len);
+
+ private:
+  bool started_{false};
 };
 
 }  // namespace esphome::wii_balance_board::detail

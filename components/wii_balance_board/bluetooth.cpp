@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+
 #include "bluetooth.h"
 #include "esphome/core/log.h"
 
@@ -18,7 +20,10 @@ static const char *NVS_NAMESPACE = "wii_bb";
 
 // Keep BT controller memory allocated on arduino-esp32 >= 3.3.7,
 // which otherwise frees it at startup when no BT library is detected.
+// Arduino-ESP32 4.x renamed the hook to btClassicInUse(); provide both
+// (the unused one is a harmless extra symbol on the other version).
 extern "C" bool btInUse() { return true; }
+extern "C" bool btClassicInUse() { return true; }
 
 #define CHECK_RESULT(x) \
   if (!x) { \
@@ -1026,10 +1031,20 @@ static int recv(uint8_t *data, uint16_t len) { return gListener(data, len); }
 static const esp_vhci_host_callback_t callback = {sendReady, recv};
 
 Bluetooth::Bluetooth() : m_impl(std::make_unique<Bluetooth::Impl>(this)) {
-  if (!btStart()) {
+  // btStartMode can fail transiently with ESP_ERR_INVALID_STATE on
+  // arduino-esp32 4.x when the controller is mid-initialisation elsewhere;
+  // retry briefly until the controller reports started.
+  bool started = false;
+  for (int attempt = 0; attempt < 10 && !started; attempt++) {
+    started = btStart() || btStarted();
+    if (!started)
+      vTaskDelay(pdMS_TO_TICKS(100));
+  }
+  if (!started) {
     ESP_LOGE(TAG, "Failed to initialize Bluetooth");
     return;
   }
+  this->started_ = true;
 
   auto *impl = m_impl.get();
   gListener = [impl](uint8_t *data, size_t len) {

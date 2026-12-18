@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+
 #include "esphome/core/log.h"
 #include "wii_balance_board.h"
 
@@ -18,8 +20,12 @@ namespace wii_balance_board {
 
 static const char *TAG = "wii_balance_board.component";
 static const char *NVS_NAMESPACE = "wii_bb";
-static constexpr size_t SAMPLE_WINDOW_SIZE = 128;
-static constexpr size_t TRIMMED_SAMPLE_COUNT = 12;
+static constexpr size_t MEASURE_SAMPLES = 120;
+static constexpr uint32_t SETTLE_SAMPLES = 60;
+static constexpr float STEP_ON_MIN_KG = 5.0f;
+static constexpr float SIDE_MIN_KG = 3.0f;
+static constexpr float SIDE_MIN_FRACTION = 0.10f;
+static constexpr float STABILITY_TOLERANCE_KG = 0.3f;
 
 uint8_t interpret_battery_level(uint8_t batteryLevel) {
   if (batteryLevel >= 0x8d) {
@@ -35,7 +41,7 @@ uint8_t interpret_battery_level(uint8_t batteryLevel) {
   }
 }
 
-WiiBalanceBoard::WiiBalanceBoard() : wii(&bluetooth), std_dev_(0.2) {}
+WiiBalanceBoard::WiiBalanceBoard() : wii(&bluetooth) {}
 
 bool WiiBalanceBoard::load_offset_(uint64_t bdaddr, float *offset) {
   char nvs_key[24];
@@ -267,6 +273,7 @@ void WiiBalanceBoard::board_disconnected(uint16_t handle) {
   if (active_board_ && active_handle_ == handle) {
     active_board_ = false;
     board_zeroed_ = false;
+    set_ready_(false);
   }
   sampleMap.erase(handle);
 }
@@ -306,74 +313,117 @@ void WiiBalanceBoard::board_sample(uint16_t handle, uint8_t battery, uint8_t ref
       battery_level_->publish_state(battery);
   }
 
-  // Sum the four cells, each already interpolated against the board's own 0/17/34 kg
-  // points, then apply its temperature correction against the reference temperature
-  // captured when the board was zeroed.
-  float totalWeight = (topRightLoad + bottomRightLoad + topLeftLoad + bottomLeftLoad) / 1000;
-  float weight = (.999 * totalWeight * (1.0 - .0007 * (sample.temperature - sample.referenceTemperature)));
+  // Per-sensor loads are already converted against factory calibration and
+  // zero-subtracted during conversion (see BalanceBoard::onData). A person
+  // steps on one foot first, so the load ramps and shifts for a second or
+  // two: only start the fixed measurement window once both sides carry load
+  // steadily (manual section 4.5). A one-foot plateau never starts it.
+  const float leftKg = (topLeftLoad + bottomLeftLoad) / 1000.0f;
+  const float rightKg = (topRightLoad + bottomRightLoad) / 1000.0f;
+  const float totalKg = leftKg + rightKg;
+  const float sideMinimum = std::max(SIDE_MIN_KG, SIDE_MIN_FRACTION * totalKg);
+  const bool bothFeetOn = totalKg >= STEP_ON_MIN_KG && leftKg >= sideMinimum && rightKg >= sideMinimum;
+  const bool validTemp = sample.temperature != 127 && sample.temperature != 128;
 
-  // Ignore small samples (noise), in std dev calculation.
-  constexpr float minimum_weight = 3.0f;
-  if (weight < minimum_weight) {
-    const uint32_t now = millis();
-    if (static_cast<uint32_t>(now - last_low_weight_log_ms_) >= 1000) {
-      last_low_weight_log_ms_ = now;
-      ESP_LOGD(TAG, "Low load raw=%.3f kg minimum=%.1f kg", static_cast<double>(weight),
-               static_cast<double>(minimum_weight));
-    }
-    return;
-  }
-
-  int size = 128;
-  sample.samples[sample.sample_count] = weight;
-  sample.sample_count = (sample.sample_count + 1) % size;
-  sample.samples_filled = std::min(sample.samples_filled + 1, static_cast<size_t>(size));
-
-  // Not enough samples yet
-  if (sample.samples_filled < static_cast<size_t>(size)) {
-    return;
-  }
-
-  // For every 16th data point, sample standard deviation.
-  if (sample.sample_count % 16 == 0) {
-    std::array<float, SAMPLE_WINDOW_SIZE> sorted_samples;
-    std::copy(std::begin(sample.samples), std::end(sample.samples), sorted_samples.begin());
-    std::sort(sorted_samples.begin(), sorted_samples.end());
-    constexpr size_t retained = SAMPLE_WINDOW_SIZE - 2 * TRIMMED_SAMPLE_COUNT;
-    float mean = 0;
-    for (size_t i = TRIMMED_SAMPLE_COUNT; i < SAMPLE_WINDOW_SIZE - TRIMMED_SAMPLE_COUNT; ++i) {
-      mean += sorted_samples[i];
-    }
-    mean /= retained;
-
-    float variance = 0.0f;
-    for (size_t i = TRIMMED_SAMPLE_COUNT; i < SAMPLE_WINDOW_SIZE - TRIMMED_SAMPLE_COUNT; ++i) {
-      const float difference = sorted_samples[i] - mean;
-      variance += difference * difference / (retained - 1);
-    }
-
-    float deviation = std::sqrt(variance);
-
-    if (mean >= minimum_weight && deviation < std_dev_) {
-      sample.measurement = mean + active_offset_;
-      if (weight_ != nullptr)
-        weight_->publish_state(sample.measurement);
-      sample.measurement_published = true;
-	  set_ready_(false);
-
-      // We have a valid sample, schedule board disconnect.
-      ESP_LOGI(TAG, "Weight measured: %.2f kg", sample.measurement);
-      ESP_LOGI(TAG, "Disconnecting the board");
-      if (!queue.reschedule(handle, millis() + 100)) {
-        ESP_LOGW(TAG, "Disconnect timer missing after measurement, scheduling fallback");
-        schedule_disconnect_(handle, active_generation_, 100);
+  switch (sample.stage) {
+    case Sample::Stage::WAITING_FOR_STEP:
+      if (bothFeetOn) {
+        sample.stage = Sample::Stage::SETTLING;
+        sample.settle_samples = 1;
+        if (!queue.reschedule(handle, millis() + 15000)) {
+          schedule_disconnect_(handle, active_generation_, 15000);
+        }
       }
-      measurement_trigger_.trigger(sample.measurement);
-    }
+      return;
+    case Sample::Stage::SETTLING:
+      if (!bothFeetOn) {
+        sample.stage = Sample::Stage::WAITING_FOR_STEP;
+        sample.settle_samples = 0;
+        return;
+      }
+      if (++sample.settle_samples >= SETTLE_SAMPLES) {
+        sample.stage = Sample::Stage::MEASURING;
+        sample.window_count = 0;
+        std::fill(std::begin(sample.sensor_sum), std::end(sample.sensor_sum), 0.0f);
+        sample.temperature_sum = 0;
+        sample.temperature_count = 0;
+      }
+      return;
+    case Sample::Stage::MEASURING:
+      break;
   }
+
+  if (!bothFeetOn) {
+    sample.stage = Sample::Stage::WAITING_FOR_STEP;
+    sample.settle_samples = 0;
+    sample.window_count = 0;
+    return;
+  }
+
+  sample.window[sample.window_count++] = totalKg;
+  sample.sensor_sum[0] += topRightLoad / 1000.0f;
+  sample.sensor_sum[1] += bottomRightLoad / 1000.0f;
+  sample.sensor_sum[2] += topLeftLoad / 1000.0f;
+  sample.sensor_sum[3] += bottomLeftLoad / 1000.0f;
+  if (validTemp) {
+    sample.temperature_sum += static_cast<float>(sample.temperature);
+    sample.temperature_count++;
+  }
+  if (sample.window_count < MEASURE_SAMPLES) {
+    return;
+  }
+
+  float mean = 0.0f;
+  float minimum = sample.window[0];
+  float maximum = sample.window[0];
+  for (size_t i = 0; i < sample.window_count; ++i) {
+    mean += sample.window[i];
+    minimum = std::min(minimum, sample.window[i]);
+    maximum = std::max(maximum, sample.window[i]);
+  }
+  mean /= static_cast<float>(sample.window_count);
+
+  // Manual section 4.4: fluctuating if mean vs min/max outside +/-0.3 kg.
+  if (mean - minimum > STABILITY_TOLERANCE_KG || maximum - mean > STABILITY_TOLERANCE_KG) {
+    ESP_LOGD(TAG, "Measurement window unstable (mean %.2f kg, min %.2f, max %.2f), settling again",
+             static_cast<double>(mean), static_cast<double>(minimum), static_cast<double>(maximum));
+    sample.stage = Sample::Stage::SETTLING;
+    sample.settle_samples = 0;
+    sample.window_count = 0;
+    return;
+  }
+
+  // Manual section 3.7: correction is applied to the averaged total, against
+  // the factory reference temperature.
+  const float averageTemp = sample.temperature_count > 0
+                                ? sample.temperature_sum / static_cast<float>(sample.temperature_count)
+                                : static_cast<float>(sample.temperature);
+  const float corrected =
+      0.99908137f * mean * (1.0f - 0.0007f * (averageTemp - static_cast<float>(sample.referenceTemperature)));
+  sample.measurement = corrected + active_offset_;
+  if (weight_ != nullptr)
+    weight_->publish_state(sample.measurement);
+  sample.measurement_published = true;
+  set_ready_(false);
+  ESP_LOGI(TAG, "Weight measured: %.2f kg (TR %.2f BR %.2f TL %.2f BL %.2f)", sample.measurement,
+           static_cast<double>(sample.sensor_sum[0] / MEASURE_SAMPLES),
+           static_cast<double>(sample.sensor_sum[1] / MEASURE_SAMPLES),
+           static_cast<double>(sample.sensor_sum[2] / MEASURE_SAMPLES),
+           static_cast<double>(sample.sensor_sum[3] / MEASURE_SAMPLES));
+  ESP_LOGI(TAG, "Disconnecting the board");
+  if (!queue.reschedule(handle, millis() + 100)) {
+    ESP_LOGW(TAG, "Disconnect timer missing after measurement, scheduling fallback");
+    schedule_disconnect_(handle, active_generation_, 100);
+  }
+  measurement_trigger_.trigger(sample.measurement);
 }
 
 void WiiBalanceBoard::setup() {
+  if (!bluetooth.started()) {
+    ESP_LOGE(TAG, "Bluetooth failed to initialize, disabling component");
+    this->mark_failed();
+    return;
+  }
   if (led_pin_ >= 0) {
     pinMode(led_pin_, OUTPUT);
   }
@@ -425,7 +475,6 @@ void WiiBalanceBoard::set_reference_temperature_sensor(sensor::Sensor *reference
 }
 void WiiBalanceBoard::set_battery_level(sensor::Sensor *battery_level) { battery_level_ = battery_level; }
 void WiiBalanceBoard::set_weight(sensor::Sensor *weight) { weight_ = weight; }
-void WiiBalanceBoard::set_stddev(float stddev) { this->std_dev_ = stddev; }
 void WiiBalanceBoard::set_led_pin(int led_pin) { this->led_pin_ = led_pin; }
 void WiiBalanceBoard::set_led_inverted(bool inverted) { this->led_inverted_ = inverted; }
 void WiiBalanceBoard::set_syncing(binary_sensor::BinarySensor *syncing) { this->syncing_ = syncing; }
