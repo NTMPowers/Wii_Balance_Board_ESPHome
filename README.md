@@ -7,7 +7,7 @@ Use a Wii Balance Board as a smart scale.
 Each weighing is one fresh connection — the board is battery powered and shuts itself
 down afterward, so there's no link to keep open between uses.
 
-1. Step on the board. It powers on and connects to the ESP32.
+1. Press the A button. The board powers on and connects to the ESP32.
 2. The board re-zeros itself with nothing on it yet, using its own calibration.
 3. `Ready to weigh` turns on.
 4. Step on and your weight is measured.
@@ -24,7 +24,7 @@ For how the Bluetooth link and calibration actually work under the hood, see
 A board must be paired before it will connect.
 
 1. Press **Start sync**. This opens a 60-second pairing window.
-2. Press the red paring button on the new board within that window.
+2. Press the red pairing button on the new board within that window.
 
 Once paired, the board reconnects automatically every time you press the A-button.
 
@@ -136,10 +136,10 @@ Both examples set `power_save_mode: none` for the WiFi connection. On weak signa
 | Option | Default | Description |
 | --- | --- | --- |
 | `syncing` | `Syncing` | Binary sensor, on while scanning for a board. |
-| `ready_to_step_on` | `Ready to weigh` | Binary sensor, on once the board has been zeroed and it is safe to step on. |
+| `ready_to_step_on` | `Ready to step on` | Binary sensor, on once the board has been zeroed and it is safe to step on. |
 | `weight` | `Weight` | Measured weight. |
 | `temperature_sensor` | `Temperature` | The board's current temperature. |
-| `reference_temperature_sensor` | `Reference temperature` | The temperature the board was zeroed at. |
+| `reference_temperature_sensor` | `Reference temperature` | The factory calibration reference temperature. |
 | `battery_level` | `Battery level` | Battery percentage. |
 | `led_pin` | none | GPIO with an LED that is lit while the board is ready to weigh. |
 | `led_inverted` | `false` | Set to `true` for an LED that lights on a low output, such as the LOLIN32 Lite's on-board LED on GPIO 22. |
