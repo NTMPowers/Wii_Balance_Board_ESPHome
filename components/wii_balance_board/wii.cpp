@@ -459,7 +459,6 @@ class Wii::BalanceBoard {
           if (static_cast<uint32_t>(millis() - tareCollectStartMs) >= TARE_WINDOW_MS && tareFinalize_()) {
             tareStage = TareStage::IDLE;
             queryState = 0;
-            set_reporting_mode(handle, 0x34, false);
             ESP_LOGD(TAG, "Board zeroed: zero shift TR=%d BR=%d TL=%d BL=%d counts, reference temperature=%u",
                      static_cast<int>(zeroShiftCounts_[0]), static_cast<int>(zeroShiftCounts_[1]),
                      static_cast<int>(zeroShiftCounts_[2]), static_cast<int>(zeroShiftCounts_[3]),

@@ -47,8 +47,9 @@ whole factory block is logged at `DEBUG` on every connection.
 ## Measurement
 
 Stepping on takes a second or two: one foot first, load ramping and shifting between
-cells. The component therefore waits until both the left and right sensor pairs carry
-load steadily (60 samples), then collects a fixed 2-second window (120 samples). The
+cells. The board reports continuously during weighing. The component waits until both
+the left and right sensor pairs carry load steadily (60 reports), then collects 120
+reports (about 2 seconds at 60 reports per second). The
 window is accepted only if its minimum and maximum are within ±0.3 kg of the mean
 (manual section 4.4); otherwise the component settles and collects a new window. The
 temperature correction (Wii Fit's formula, see WiiBrew) is applied once to the window
