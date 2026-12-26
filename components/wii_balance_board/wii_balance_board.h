@@ -23,11 +23,14 @@ struct Sample {
   enum class Stage : uint8_t { WAITING_FOR_STEP, SETTLING, MEASURING };
   Stage stage{Stage::WAITING_FOR_STEP};
   uint32_t settle_samples{0};
-  float window[120]{};
-  float sensor_sum[4]{};
-  size_t window_count{0};
-  float temperature_sum{0};
-  uint32_t temperature_count{0};
+  // Sliding window over the latest reports, in kg per sensor (TR, BR, TL, BL).
+  static constexpr size_t WINDOW_SIZE = 128;
+  float window[WINDOW_SIZE][4]{};
+  uint8_t window_temperature[WINDOW_SIZE]{};
+  size_t window_count{0};  // reports collected since measuring started
+  uint32_t measure_start_ms{0};
+  float best_drift{INFINITY};  // steadiest window so far, and its peak deviation
+  float best_peak{INFINITY};
   uint8_t temperature{0};
   uint8_t referenceTemperature{0};
   float measurement{NAN};

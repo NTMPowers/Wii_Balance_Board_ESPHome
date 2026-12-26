@@ -361,17 +361,17 @@ struct Bluetooth::Impl {
       } else {
         ESP_LOGW(TAG, "write_default_link_policy failed status=0x%02X", data[3]);
       }
-      // Widen the page scan window well beyond the default (~11ms out of every 1.28s, <1%
-      // duty cycle) to reduce the chance of missing an incoming page from the board while
-      // sharing the radio with Wi-Fi. Kept modest (~25% duty cycle): a 100% and even a 50%
-      // duty cycle combined with esp_coex_preference_set(ESP_COEX_PREFER_BT) completely broke
-      // Wi-Fi association (probe requests never completed at all) -- the ESP32 has only one
-      // shared antenna, so BT/Wi-Fi coexistence is a hard time-slice tradeoff, not free. The
-      // explicit coexistence preference override was reverted entirely for the same reason.
-      CHECK_RESULT(enqueue_cmd_write_page_scan_activity(txBuffer, 0x0800, 0x0200));
+      // The board pages for only about a second after a button press, so scan often: a 20 ms
+      // window every 80 ms gives each attempt about 12 windows. A 1.28 s interval gave it one,
+      // which Wi-Fi activity could take. The GAP specification likewise recommends a very short
+      // interval with interlaced scan when the pager's clock estimate may be out of date.
+      // Interlaced scan uses two windows, so this is a 50% duty cycle, as before. Wi-Fi shares
+      // the radio, and wider windows combined with esp_coex_preference_set(ESP_COEX_PREFER_BT)
+      // broke Wi-Fi association.
+      CHECK_RESULT(enqueue_cmd_write_page_scan_activity(txBuffer, 0x0080, 0x0020));
     } else if (data[1] == 0x1C && data[2] == 0x0C) {  // write_page_scan_activity
       if (data[3] == 0x00) {
-        ESP_LOGD(TAG, "Page scan window widened");
+        ESP_LOGD(TAG, "Page scan activity set");
       } else {
         ESP_LOGW(TAG, "write_page_scan_activity failed status=0x%02X", data[3]);
       }
@@ -548,6 +548,7 @@ struct Bluetooth::Impl {
   }
 
   void dumpHex(const char *label, const uint8_t *data, size_t len) {
+#if ESPHOME_LOG_LEVEL >= ESPHOME_LOG_LEVEL_VERBOSE
     char buf[256];
     size_t pos = 0;
     for (size_t i = 0; i < len && pos < sizeof(buf) - 4; i++) {
@@ -555,6 +556,11 @@ struct Bluetooth::Impl {
       if (n > 0) pos += n;
     }
     ESP_LOGV(TAG, "%s [%d] %s", label, len, buf);
+#else
+    (void) label;
+    (void) data;
+    (void) len;
+#endif
   }
 
   void handleHCIEvent(uint8_t eventCode, uint8_t *data, size_t len) {

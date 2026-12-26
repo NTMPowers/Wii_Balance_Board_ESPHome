@@ -20,7 +20,7 @@ component does that at the start of each connection, in host RAM only (manual se
 2. The reporting mode is set to `0x34`, which is what makes the board stream weight
    reports. The first 200 ms of reports are discarded (values fluctuate briefly after
    a reporting change, manual section 3.5).
-3. The raw sensors are averaged over 2 seconds (120 samples at 60 Hz) with nothing on
+3. The raw sensors are averaged over 2 seconds (about 95 reports) with nothing on
    the board.
 4. The factory calibration points are shifted in RAM by (average − factory 0 kg point)
    per sensor, spans unchanged. Subsequent readings interpolate against the shifted
@@ -48,11 +48,24 @@ whole factory block is logged at `DEBUG` on every connection.
 
 Stepping on takes a second or two: one foot first, load ramping and shifting between
 cells. The board reports continuously during weighing. The component waits until both
-the left and right sensor pairs carry load steadily (60 reports), then collects 120
-reports (about 2 seconds at 60 reports per second). The
-window is accepted only if its minimum and maximum are within ±0.3 kg of the mean
-(manual section 4.4); otherwise the component settles and collects a new window. The
-temperature correction (Wii Fit's formula, see WiiBrew) is applied once to the window
+the left and right sensor pairs carry load (32 reports), then keeps a sliding window of
+the latest 128 reports (just under 3 seconds at the 45 or so reports per second seen in
+practice). The window is accepted once the averages of its older and newer half agree
+within 0.10 kg and no report is more than 0.75 kg from the mean. Until then it moves on by
+one report at a time, so a brief wobble only delays the result.
+
+Nintendo's manual (section 4.4) asks for every report to be within ±0.3 kg of the mean.
+That rejects good weighings: in five recorded ones, single reports of a person standing
+still regularly strayed further than that, while the window average stayed within about
+0.07 kg of the average for the whole time on the board.
+
+The limits are matched to the board. Its resolution is about 10 g per count and sensor.
+Bartlett, Ting and Bingham (Gait & Posture, 2014) measured nine boards with loads up to
+45.8 kg and found an average whole-board repeatability of 1.3 N (0.13 kg) and a total
+force uncertainty of 9.1 N (0.93 kg) across boards. A steadier average than 0.10 kg would
+therefore not make the weight more accurate.
+
+The temperature correction (Wii Fit's formula, see WiiBrew) is applied once to the window
 average, using the window's average temperature against the factory reference
 temperature. The per-board offset is applied after that.
 
@@ -70,6 +83,15 @@ inside the pairing window opened by **Start sync**. That button allows an unpair
 to connect and complete PIN entry for 60 seconds, then runs an inquiry to find it. Both
 removal buttons disconnect a connected board immediately rather than leaving the session
 up until it times out.
+
+## Listening for the board
+
+After a button press the board calls the ESP32 for only about a second. The ESP32 can only
+answer while its page scan window is open, and it shares one radio with Wi-Fi. The component
+opens a 20 ms window every 80 ms, with interlaced scan, so each call meets several windows.
+A call that arrives outside every window is never seen by the ESP32 and leaves no log line.
+
+A weak Wi-Fi signal makes missed calls more likely. If a press does nothing, press again.
 
 ## Reconnection protocol
 
@@ -99,8 +121,8 @@ collision is detected, and the role switch is retried once the link is encrypted
 board's own attempt has long finished, which cannot collide again.
 
 The board also re-pages within a few seconds of a clean disconnect while someone is still
-standing on it. Those pages are rejected for 10 seconds after each attempt, which stops
-the board from immediately re-connecting before it has been stepped off.
+standing on it. Those pages are rejected for 10 seconds, and every rejected attempt starts
+the 10 seconds again. This stops the board from reconnecting before it has been stepped off.
 
 ## Contributions
 

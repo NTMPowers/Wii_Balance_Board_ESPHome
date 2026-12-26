@@ -20,12 +20,16 @@ namespace wii_balance_board {
 
 static const char *TAG = "wii_balance_board.component";
 static const char *NVS_NAMESPACE = "wii_bb";
-static constexpr size_t MEASURE_SAMPLES = 120;
-static constexpr uint32_t SETTLE_SAMPLES = 60;
+static constexpr size_t MEASURE_SAMPLES = Sample::WINDOW_SIZE;
+static constexpr uint32_t SETTLE_SAMPLES = 32;
 static constexpr float STEP_ON_MIN_KG = 5.0f;
 static constexpr float SIDE_MIN_KG = 3.0f;
 static constexpr float SIDE_MIN_FRACTION = 0.10f;
-static constexpr float STABILITY_TOLERANCE_KG = 0.3f;
+// A standing person sways and their heartbeat moves the load, so single reports stray several
+// hundred grams while the average holds still. The average decides; the peak limit only
+// catches real movement.
+static constexpr float DRIFT_TOLERANCE_KG = 0.10f;
+static constexpr float PEAK_TOLERANCE_KG = 0.75f;
 
 uint8_t interpret_battery_level(uint8_t batteryLevel) {
   if (batteryLevel >= 0x8d) {
@@ -211,7 +215,6 @@ void WiiBalanceBoard::board_connected(uint16_t handle, uint64_t bdaddr) {
   // Drop a stale disconnect task for a previous connection on this handle.
   queue.cancel(handle);
 
-  Sample sample;
   active_handle_ = handle;
   active_bdaddr_ = bdaddr;
   active_board_ = true;
@@ -222,7 +225,7 @@ void WiiBalanceBoard::board_connected(uint16_t handle, uint64_t bdaddr) {
   // Fire trigger so YAML automation can publish the offset to the text sensor.
   offset_loaded_trigger_.trigger(active_offset_);
   set_ready_(false);
-  sampleMap.emplace(handle, sample);
+  sampleMap.try_emplace(handle);
   ESP_LOGI(TAG, "Zeroing the board");
 
   // Schedule timeout disconnect; guarded by session generation so a task from
@@ -242,6 +245,11 @@ void WiiBalanceBoard::schedule_disconnect_(uint16_t handle, uint32_t generation,
     auto sample = sampleMap.find(handle);
     if (sample == sampleMap.end() || !sample->second.measurement_published) {
       ESP_LOGI(TAG, "Timeout reached. Disconnecting board.");
+      if (sample != sampleMap.end() && std::isfinite(sample->second.best_drift)) {
+        ESP_LOGI(TAG, "No stable measurement: steadiest window drifted %.2f kg (limit %.2f) with peaks of %.2f kg (limit %.2f)",
+                 static_cast<double>(sample->second.best_drift), static_cast<double>(DRIFT_TOLERANCE_KG),
+                 static_cast<double>(sample->second.best_peak), static_cast<double>(PEAK_TOLERANCE_KG));
+      }
     }
     wii.disconnect(handle);
   });
@@ -323,7 +331,6 @@ void WiiBalanceBoard::board_sample(uint16_t handle, uint8_t battery, uint8_t ref
   const float totalKg = leftKg + rightKg;
   const float sideMinimum = std::max(SIDE_MIN_KG, SIDE_MIN_FRACTION * totalKg);
   const bool bothFeetOn = totalKg >= STEP_ON_MIN_KG && leftKg >= sideMinimum && rightKg >= sideMinimum;
-  const bool validTemp = sample.temperature != 127 && sample.temperature != 128;
 
   switch (sample.stage) {
     case Sample::Stage::WAITING_FOR_STEP:
@@ -344,9 +351,7 @@ void WiiBalanceBoard::board_sample(uint16_t handle, uint8_t battery, uint8_t ref
       if (++sample.settle_samples >= SETTLE_SAMPLES) {
         sample.stage = Sample::Stage::MEASURING;
         sample.window_count = 0;
-        std::fill(std::begin(sample.sensor_sum), std::end(sample.sensor_sum), 0.0f);
-        sample.temperature_sum = 0;
-        sample.temperature_count = 0;
+        sample.measure_start_ms = millis();
       }
       return;
     case Sample::Stage::MEASURING:
@@ -360,43 +365,65 @@ void WiiBalanceBoard::board_sample(uint16_t handle, uint8_t battery, uint8_t ref
     return;
   }
 
-  sample.window[sample.window_count++] = totalKg;
-  sample.sensor_sum[0] += topRightLoad / 1000.0f;
-  sample.sensor_sum[1] += bottomRightLoad / 1000.0f;
-  sample.sensor_sum[2] += topLeftLoad / 1000.0f;
-  sample.sensor_sum[3] += bottomLeftLoad / 1000.0f;
-  if (validTemp) {
-    sample.temperature_sum += static_cast<float>(sample.temperature);
-    sample.temperature_count++;
-  }
-  if (sample.window_count < MEASURE_SAMPLES) {
+  const size_t slot = sample.window_count % MEASURE_SAMPLES;
+  sample.window[slot][0] = topRightLoad / 1000.0f;
+  sample.window[slot][1] = bottomRightLoad / 1000.0f;
+  sample.window[slot][2] = topLeftLoad / 1000.0f;
+  sample.window[slot][3] = bottomLeftLoad / 1000.0f;
+  sample.window_temperature[slot] = temperature;
+  if (++sample.window_count < MEASURE_SAMPLES) {
     return;
   }
 
+  float sensorMean[4]{};
   float mean = 0.0f;
-  float minimum = sample.window[0];
-  float maximum = sample.window[0];
-  for (size_t i = 0; i < sample.window_count; ++i) {
-    mean += sample.window[i];
-    minimum = std::min(minimum, sample.window[i]);
-    maximum = std::max(maximum, sample.window[i]);
+  float olderHalf = 0.0f;
+  const size_t oldest = sample.window_count % MEASURE_SAMPLES;
+  float minimum = INFINITY;
+  float maximum = -INFINITY;
+  float temperatureSum = 0.0f;
+  uint32_t temperatureCount = 0;
+  for (size_t i = 0; i < MEASURE_SAMPLES; ++i) {
+    float total = 0.0f;
+    for (size_t sensor = 0; sensor < 4; ++sensor) {
+      total += sample.window[i][sensor];
+      sensorMean[sensor] += sample.window[i][sensor] / static_cast<float>(MEASURE_SAMPLES);
+    }
+    mean += total;
+    if ((i + MEASURE_SAMPLES - oldest) % MEASURE_SAMPLES < MEASURE_SAMPLES / 2) {
+      olderHalf += total;
+    }
+    minimum = std::min(minimum, total);
+    maximum = std::max(maximum, total);
+    const uint8_t reading = sample.window_temperature[i];
+    if (reading != 127 && reading != 128) {
+      temperatureSum += static_cast<float>(reading);
+      temperatureCount++;
+    }
   }
-  mean /= static_cast<float>(sample.window_count);
+  // Difference between the averages of the newer and the older half of the window.
+  const float drift = std::fabs(mean - 2.0f * olderHalf) / static_cast<float>(MEASURE_SAMPLES / 2);
+  mean /= static_cast<float>(MEASURE_SAMPLES);
 
-  // Manual section 4.4: fluctuating if mean vs min/max outside +/-0.3 kg.
-  if (mean - minimum > STABILITY_TOLERANCE_KG || maximum - mean > STABILITY_TOLERANCE_KG) {
-    ESP_LOGD(TAG, "Measurement window unstable (mean %.2f kg, min %.2f, max %.2f), settling again",
-             static_cast<double>(mean), static_cast<double>(minimum), static_cast<double>(maximum));
-    sample.stage = Sample::Stage::SETTLING;
-    sample.settle_samples = 0;
-    sample.window_count = 0;
+  // The window slides by one report, so a brief wobble only delays the result until it has
+  // left the window.
+  const float peak = std::max(mean - minimum, maximum - mean);
+  if (drift < sample.best_drift) {
+    sample.best_drift = drift;
+    sample.best_peak = peak;
+  }
+  if (drift > DRIFT_TOLERANCE_KG || peak > PEAK_TOLERANCE_KG) {
     return;
   }
+  ESP_LOGD(TAG, "Stable window after %u reports in %lu ms, drift %.2f kg, peaks within %.2f kg",
+           static_cast<unsigned>(sample.window_count),
+           static_cast<unsigned long>(millis() - sample.measure_start_ms), static_cast<double>(drift),
+           static_cast<double>(peak));
 
   // Manual section 3.7: correction is applied to the averaged total, against
   // the factory reference temperature.
-  const float averageTemp = sample.temperature_count > 0
-                                ? sample.temperature_sum / static_cast<float>(sample.temperature_count)
+  const float averageTemp = temperatureCount > 0
+                                ? temperatureSum / static_cast<float>(temperatureCount)
                                 : static_cast<float>(sample.temperature);
   const float corrected =
       0.99908137f * mean * (1.0f - 0.0007f * (averageTemp - static_cast<float>(sample.referenceTemperature)));
@@ -406,10 +433,10 @@ void WiiBalanceBoard::board_sample(uint16_t handle, uint8_t battery, uint8_t ref
   sample.measurement_published = true;
   set_ready_(false);
   ESP_LOGI(TAG, "Weight measured: %.2f kg (TR %.2f BR %.2f TL %.2f BL %.2f)", sample.measurement,
-           static_cast<double>(sample.sensor_sum[0] / MEASURE_SAMPLES),
-           static_cast<double>(sample.sensor_sum[1] / MEASURE_SAMPLES),
-           static_cast<double>(sample.sensor_sum[2] / MEASURE_SAMPLES),
-           static_cast<double>(sample.sensor_sum[3] / MEASURE_SAMPLES));
+           static_cast<double>(sensorMean[0]),
+           static_cast<double>(sensorMean[1]),
+           static_cast<double>(sensorMean[2]),
+           static_cast<double>(sensorMean[3]));
   ESP_LOGI(TAG, "Disconnecting the board");
   if (!queue.reschedule(handle, millis() + 100)) {
     ESP_LOGW(TAG, "Disconnect timer missing after measurement, scheduling fallback");

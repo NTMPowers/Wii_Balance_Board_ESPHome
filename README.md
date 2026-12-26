@@ -10,11 +10,15 @@ down afterward, so there's no link to keep open between uses.
 1. Press the A button. The board powers on and connects to the ESP32.
 2. The board re-zeros itself with nothing on it yet, using its own calibration.
 3. `Ready to weigh` turns on.
-4. Step on and your weight is measured.
+4. Step on and stand still. Your weight is measured in about four seconds.
 5. The board disconnects and powers off.
 
 If a connection doesn't produce a valid measurement, it's automatically dropped after a
 short timeout, so a session can never hang.
+
+After each weighing the board is ignored until it has been quiet for 10 seconds, because it
+tries to reconnect by itself while someone is still standing on it. Wait at least that long
+before pressing the button again.
 
 For how the Bluetooth link and calibration actually work under the hood, see
 [TECHNICAL.md](TECHNICAL.md).
@@ -172,7 +176,7 @@ link and the board powers off.
 
 ## Tested versions
 
-Tested with ESPHome 2026.11.3 (ESP-IDF 5.5.6, Arduino 3.3.12) and ESPHome 2026.12.1 (ESP-IDF 6.1.1, Arduino 4.0.0).
+Tested with ESPHome 2026.11.3 (ESP-IDF 5.5.6, Arduino 3.3.12) and ESPHome 2026.12.2 (ESP-IDF 6.1.1, Arduino 4.0.0).
 
 ## Contributions
 
