@@ -249,7 +249,7 @@ struct Bluetooth::Impl {
     return removed;
   }
 
-  void step() {
+  void sendQueued_() {
     while (esp_vhci_host_check_send_available()) {
       if (auto txData = txBuffer.read(0)) {
         ESP_LOGV(TAG, "TX (%u bytes): %s", (unsigned)txData.size(), formatHex(txData.data(), txData.size()));
@@ -258,6 +258,10 @@ struct Bluetooth::Impl {
         break;
       }
     }
+  }
+
+  void step() {
+    sendQueued_();
 
     // Drain every queued RX packet per tick: the disconnect handshake uses
     // wall-clock retry timers, so leaving confirmations sitting unread behind
@@ -500,6 +504,8 @@ struct Bluetooth::Impl {
     if (connectionRequestListener(bluetooth, HCIConnectionRequest{.bdaddr = bdaddr, .classOfDevice = cod})) {
       ESP_LOGD(TAG, "Accepting connection from %s role=0x00 (become master)", formatHex((uint8_t *)&bdaddr, 6));
       CHECK_RESULT(enqueue_cmd_accept_connection(txBuffer, bdaddr, 0x00));
+      // Send the answer now instead of in the next loop.
+      sendQueued_();
     } else {
       ESP_LOGD(TAG, "Rejecting connection from %s", formatHex((uint8_t *)&bdaddr, 6));
       CHECK_RESULT(enqueue_cmd_reject_connection(txBuffer, bdaddr, 0x0F));
